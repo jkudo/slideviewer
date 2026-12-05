@@ -16,7 +16,10 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -32,21 +35,38 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Install conversion tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libreoffice poppler-utils fonts-noto-cjk fonts-ipafont-gothic fonts-ipafont-mincho locales
-          sudo locale-gen ja_JP.UTF-8
-          sudo update-locale LANG=ja_JP.UTF-8
-          fc-cache -f -v
+      - name: Install LibreOffice
+        shell: pwsh
+        run: choco install libreoffice-fresh -y --no-progress
 
-      - name: Convert PowerPoint files to PDF
+      - name: Install Poppler (pdftoppm)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          path-type: inherit
+          install: mingw-w64-ucrt-x86_64-poppler
+
+      - name: List installed Japanese fonts
+        shell: pwsh
         run: |
-          export LANG=ja_JP.UTF-8
-          export LC_ALL=ja_JP.UTF-8
-          mkdir -p public/decks
-          mkdir -p public/decks/pdfs
-          mkdir -p public/decks/images
+          $keys = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts', 'HKCU:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts'
+          foreach ($k in $keys) {
+            if (Test-Path $k) {
+              (Get-ItemProperty $k).PSObject.Properties.Name |
+                Where-Object { $_ -match 'Yu |游|Meiryo|メイリオ|MS |ＭＳ|HG|BIZ|UD ' } |
+                Sort-Object
+            }
+          }
+
+      - name: Convert PowerPoint files to PDF and images
+        shell: msys2 {0}
+        run: |
+          set -uo pipefail
+          SOFFICE="/c/Program Files/LibreOffice/program/soffice.com"
+          mkdir -p public/decks/pdfs public/decks/images
+          # Work under an ASCII-only path: some Windows tools mishandle Japanese file names.
+          work=.slideconv
 
           found=0
           shopt -s nullglob
@@ -54,14 +74,36 @@ jobs:
             found=1
             base_name="$(basename "$file")"
             stem="${base_name%.*}"
-            libreoffice --headless --convert-to pdf --outdir public/decks/pdfs "$file"
-            mkdir -p "public/decks/images/$stem"
-            pdftoppm -jpeg -forcenum "public/decks/pdfs/${stem}.pdf" "public/decks/images/$stem/$stem"
-            # Normalize generated PDF filename for stable URLs.
-            if [ -f "public/decks/pdfs/$stem.pdf" ] && [ "$stem.pdf" != "${stem}.pdf" ]; then
-              mv "public/decks/pdfs/$stem.pdf" "public/decks/pdfs/${stem}.pdf"
+            ext="${base_name##*.}"
+            rm -rf "$work"
+            mkdir -p "$work/out" "$work/img"
+
+            # A PDF exported from PowerPoint (decks/<deck>.pdf) keeps the original fonts; prefer it.
+            src_pdf=""
+            for cand in "decks/$stem.pdf" "decks/$stem.PDF"; do
+              [ -f "$cand" ] && src_pdf="$cand" && break
+            done
+            if [ -n "$src_pdf" ]; then
+              echo "Using $src_pdf for $base_name"
+              cp "$src_pdf" "$work/out/deck.pdf"
+            else
+              cp "$file" "$work/deck.$ext"
+              "$SOFFICE" --headless --norestore --convert-to pdf --outdir "$work/out" "$work/deck.$ext"
             fi
+
+            if [ ! -f "$work/out/deck.pdf" ]; then
+              echo "::warning::PDF conversion failed for $base_name"
+              continue
+            fi
+
+            pdftoppm -jpeg -forcenum "$work/out/deck.pdf" "$work/img/page"
+            cp "$work/out/deck.pdf" "public/decks/pdfs/${stem}.pdf"
+            mkdir -p "public/decks/images/$stem"
+            for img in "$work/img"/page-*.jpg; do
+              mv "$img" "public/decks/images/$stem/${stem}-${img##*page-}"
+            done
           done
+          rm -rf "$work"
 
           if [ "$found" -eq 0 ]; then
             echo "No PowerPoint files found under decks/."
@@ -72,7 +114,7 @@ jobs:
           node <<'EOF'
           const fs = require('fs')
           const path = require('path')
-          const { execSync } = require('child_process')
+          const { execFileSync } = require('child_process')
 
           const sourceDir = path.join(process.cwd(), 'decks')
           const pdfDir = path.join(process.cwd(), 'public', 'decks', 'pdfs')
@@ -95,14 +137,6 @@ jobs:
                 continue
               }
 
-              let pageCount = 0
-              try {
-                const value = execSync(`pdfinfo "${pdfPath}" | awk '/^Pages:/ {print $2}'`, { encoding: 'utf-8' }).trim()
-                pageCount = Number.parseInt(value, 10) || 0
-              } catch {
-                pageCount = 0
-              }
-
               const imageDir = path.join(imageRootDir, stem)
               const pages = fs.existsSync(imageDir)
                 ? fs.readdirSync(imageDir)
@@ -115,19 +149,17 @@ jobs:
                     .map((name) => `decks/images/${stem}/${name}`)
                 : []
 
-              if (pageCount === 0) {
-                pageCount = pages.length
-              }
+              const pageCount = pages.length
 
               let uploadedAt = ''
               try {
-                uploadedAt = execSync(`git log -1 --format=%aI -- "decks/${fileName}"`, { encoding: 'utf-8' }).trim()
+                uploadedAt = execFileSync('git', ['log', '-1', '--format=%aI', '--', `decks/${fileName}`], { encoding: 'utf-8' }).trim()
               } catch {
                 uploadedAt = ''
               }
 
               decks.push({
-                id: stem.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, ''),
+                id: stem.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-+|-+$/g, '') || `deck-${decks.length + 1}`,
                 title: stem.replace(/[-_]+/g, ' ').trim(),
                 fileName,
                 sourcePath: `decks/${fileName}`,
